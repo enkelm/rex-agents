@@ -184,10 +184,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      typebox:
-        specifier: ^1.4.5
-        version: 1.4.8
     devDependencies:
       '@types/node':
         specifier: ^26.6.6
@@ -201,6 +197,9 @@ importers:
       oxlint-tsgolint:
         specifier: ^7.0.2006
         version: 7.0.2009
+      typebox:
+        specifier: ^1.4.5
+        version: 1.4.8
       typescript:
         specifier: ^7.0.2
         version: 7.0.2

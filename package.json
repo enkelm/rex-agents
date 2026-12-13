@@ -42,16 +42,17 @@
     "fmt:check": "oxfmt --check",
     "test": "vitest run"
   },
-  "dependencies": {
-    "typebox": "^1.4.5"
-  },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "oxfmt": "^0.77.0",
     "oxlint": "^1.92.0",
     "oxlint-tsgolint": "^7.0.2006",
+    "typebox": "^1.4.5",
     "typescript": "^7.0.2",
     "vitest": "^5.1.0"
+  },
+  "peerDependencies": {
+    "typebox": "*"
   },
   "engines": {
     "node": ">=26"

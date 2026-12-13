@@ -2,7 +2,14 @@ import { watch, type FSWatcher } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { settleBackgroundTurn, type TurnOutcomeReport } from "./runtime.ts";
-import { listWorkers, readTurnPointer, stateDir, workerPaths } from "./store.ts";
+import {
+  claimTurnDelivered,
+  isTurnDelivered,
+  listWorkers,
+  readTurnPointer,
+  stateDir,
+  workerPaths,
+} from "./store.ts";
 import { isRecord, isTerminalStatus } from "./types.ts";
 
 const DELIVERED_ENTRY_TYPE = "rex-agents-delivered";
@@ -16,8 +23,13 @@ interface PiSessionEntry {
   data?: unknown;
 }
 
+interface PiSessionHeader {
+  timestamp?: string;
+}
+
 interface PiSessionManager {
   getBranch(): readonly PiSessionEntry[];
+  getHeader?(): PiSessionHeader | null | undefined;
 }
 
 export interface PiWatchContext {
@@ -76,6 +88,23 @@ function collectDeliveredKeys(entries: readonly PiSessionEntry[]): Set<string> {
   return keys;
 }
 
+function readSessionReason(event: unknown): string | null {
+  if (!isRecord(event) || typeof event.reason !== "string") return null;
+  return event.reason;
+}
+
+function resolveSessionStartedAt(event: unknown, ctx: PiWatchContext): number | null {
+  const headerTs = ctx.sessionManager.getHeader?.()?.timestamp;
+  if (typeof headerTs === "string") {
+    const parsed = Date.parse(headerTs);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (readSessionReason(event) === "new") {
+    return Date.now();
+  }
+  return null;
+}
+
 export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExtensionAPI) => void {
   return function piWatch(pi: PiWatchExtensionAPI): void {
     const isChild = deps.isWorkerChild ?? Boolean(process.env.REX_AGENT_RUN_ID?.trim());
@@ -90,6 +119,7 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
     const settleTurn = deps.settleTurn ?? settleBackgroundTurn;
 
     let delivered = new Set<string>();
+    let sessionStartedAt: number | null = null;
     const inFlight = new Set<string>();
     const workerWatchers = new Map<string, WorkerWatchHandles>();
     let rootWatcher: FSWatcher | null = null;
@@ -216,16 +246,26 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
             if (worker.parentBlockId !== parentBlockId) continue;
             const pointer = await readTurnPointer(worker.id);
             if (!pointer?.background) continue;
+            if (sessionStartedAt !== null && pointer.startedAt < sessionStartedAt) continue;
 
             const key = deliveryKey(worker.id, pointer.seq);
             if (delivered.has(key) || inFlight.has(key)) continue;
+            if (await isTurnDelivered(worker.id, pointer.seq)) {
+              delivered.add(key);
+              continue;
+            }
 
             inFlight.add(key);
             try {
               const report = await settleTurn(worker.id, pointer.seq);
               if (stopped) return;
               if (report) {
-                deliverReport(key, report);
+                const claim = await claimTurnDelivered(worker.id, pointer.seq);
+                if (claim === "claimed") {
+                  deliverReport(key, report);
+                } else {
+                  delivered.add(key);
+                }
                 stopWatchingWorker(worker.id);
               } else if (!isTerminalStatus(worker.status)) {
                 activeIds.add(worker.id);
@@ -283,24 +323,32 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
       }
     };
 
-    const syncFromContext = async (ctx: PiWatchContext) => {
+    const syncFromContext = async (
+      event: unknown,
+      ctx: PiWatchContext,
+      options: { preserveStartedAt?: boolean } = {},
+    ) => {
       stopped = false;
       delivered = collectDeliveredKeys(ctx.sessionManager.getBranch());
+      const resolvedStartedAt = resolveSessionStartedAt(event, ctx);
+      if (resolvedStartedAt !== null || !options.preserveStartedAt) {
+        sessionStartedAt = resolvedStartedAt;
+      }
       await startRootWatch();
       await runScan();
     };
 
-    pi.on("session_start", async (_event, ctx) => {
-      await syncFromContext(ctx);
+    pi.on("session_start", async (event, ctx) => {
+      await syncFromContext(event, ctx);
     });
-    pi.on("session_switch", async (_event, ctx) => {
-      await syncFromContext(ctx);
+    pi.on("session_switch", async (event, ctx) => {
+      await syncFromContext(event, ctx);
     });
-    pi.on("session_fork", async (_event, ctx) => {
-      await syncFromContext(ctx);
+    pi.on("session_fork", async (event, ctx) => {
+      await syncFromContext(event, ctx);
     });
-    pi.on("session_tree", async (_event, ctx) => {
-      await syncFromContext(ctx);
+    pi.on("session_tree", async (event, ctx) => {
+      await syncFromContext(event, ctx, { preserveStartedAt: true });
     });
     pi.on("session_shutdown", () => {
       stopped = true;

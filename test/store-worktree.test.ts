@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  claimTurnDelivered,
   cleanupOldWorkers,
   isTakenOver,
+  isTurnDelivered,
   listWorkers,
   markTakenOver,
   readConfig,
@@ -158,6 +160,12 @@ describe("store and worktree", () => {
     expect(await markTakenOver(id1)).toBe("claimed");
     expect(await markTakenOver(id1)).toBe("already");
     expect(await isTakenOver(id1)).toBe(true);
+
+    expect(await isTurnDelivered(id1, 1)).toBe(false);
+    expect(await claimTurnDelivered(id1, 1)).toBe("claimed");
+    expect(await claimTurnDelivered(id1, 1)).toBe("already");
+    expect(await isTurnDelivered(id1, 1)).toBe(true);
+    expect(await isTurnDelivered(id1, 2)).toBe(false);
 
     await cleanupOldWorkers(30);
     const afterCleanup = await listWorkers();

@@ -67,6 +67,7 @@ export function workerPaths(workerId: string) {
     takenOver: join(dir, "taken_over"),
     turnPrompt: (seq: number) => join(dir, "turns", `${seq}-prompt.md`),
     turnResult: (seq: number) => join(dir, "turns", `${seq}-result.json`),
+    turnDelivered: (seq: number) => join(dir, "turns", `${seq}-delivered`),
   };
 }
 
@@ -166,6 +167,35 @@ export async function writeTurnResultOnce(result: TurnResult): Promise<boolean> 
 export async function readTurnResult(workerId: string, seq: number): Promise<TurnResult | null> {
   const raw = await readJsonOrNull(workerPaths(workerId).turnResult(seq));
   return raw ? parseSchema(TurnResultSchema, raw) : null;
+}
+
+export async function isTurnDelivered(workerId: string, seq: number): Promise<boolean> {
+  try {
+    await access(workerPaths(workerId).turnDelivered(seq), constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function claimTurnDelivered(
+  workerId: string,
+  seq: number,
+): Promise<"claimed" | "already"> {
+  const target = workerPaths(workerId).turnDelivered(seq);
+  await ensurePrivateDir(dirname(target));
+  try {
+    const fh = await open(target, "wx", 0o600);
+    try {
+      await fh.writeFile(`${new Date().toISOString()}\n`, "utf8");
+    } finally {
+      await fh.close();
+    }
+    return "claimed";
+  } catch (error) {
+    if (errnoCode(error) === "EEXIST") return "already";
+    throw error;
+  }
 }
 
 export async function isTakenOver(workerId: string): Promise<boolean> {

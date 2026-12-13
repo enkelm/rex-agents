@@ -23,20 +23,24 @@ interface Harness {
   ctx: PiWatchContext;
   entries: Array<{ type: string; customType: string; data?: unknown }>;
   messages: Array<{ message: PiWatchMessage; options: PiWatchSendOptions | undefined }>;
-  emit: (event: string) => Promise<void>;
+  emit: (event: string, payload?: unknown) => Promise<void>;
 }
 
-function createHarness(): Harness {
+function createHarness(harnessOptions: { headerTimestamp?: string } = {}): Harness {
   const handlers = new Map<
     string,
     Array<(event: unknown, ctx: PiWatchContext) => Promise<void> | void>
   >();
   const entries: Array<{ type: string; customType: string; data?: unknown }> = [];
   const messages: Array<{ message: PiWatchMessage; options: PiWatchSendOptions | undefined }> = [];
+  const { headerTimestamp } = harnessOptions;
 
   const ctx: PiWatchContext = {
     sessionManager: {
       getBranch: () => entries,
+      ...(headerTimestamp !== undefined
+        ? { getHeader: () => ({ timestamp: headerTimestamp }) }
+        : {}),
     },
   };
 
@@ -59,9 +63,9 @@ function createHarness(): Harness {
     ctx,
     entries,
     messages,
-    async emit(event: string) {
+    async emit(event: string, payload: unknown = {}) {
       for (const handler of handlers.get(event) ?? []) {
-        await handler({}, ctx);
+        await handler(payload, ctx);
       }
     },
   };
@@ -263,5 +267,117 @@ describe("pi-watch extension", () => {
     expect(h.messages[0]?.message.content).toContain("Late worker done.");
 
     await h.emit("session_shutdown");
+  });
+
+  it("does not replay an already-delivered --bg worker into a /new or fresh session", async () => {
+    const bgId = "2233445566778899";
+    await ensurePrivateDir(workerPaths(bgId).turnsDir);
+
+    const bgWorker = makeWorker({ id: bgId, name: "prior-review", status: "completed" });
+    await writeWorker(bgWorker);
+    await writeTurnPointer(bgId, {
+      seq: 1,
+      startedAt: Date.now(),
+      promptFile: workerPaths(bgId).turnPrompt(1),
+      background: true,
+    });
+    await writeTurnResultOnce(makeResult(bgId, 1, "Prior session answer."));
+
+    const settleTurn = async (workerId: string, seq: number) => ({
+      worker: { ...bgWorker, id: workerId },
+      result: makeResult(workerId, seq, "Prior session answer."),
+      formatted: "Worker prior-review [codex] completed:\nPrior session answer.",
+    });
+
+    // Session 1 receives the background result and records delivery on disk.
+    const s1 = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent", isWorkerChild: false, settleTurn })(
+      s1.api,
+    );
+    await s1.emit("session_start");
+    expect(s1.messages).toHaveLength(1);
+    await s1.emit("session_shutdown");
+
+    // Session 2 starts fresh (empty branch, e.g. /new or restarted Pi in the same Rex pane).
+    const s2 = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent", isWorkerChild: false, settleTurn })(
+      s2.api,
+    );
+    await s2.emit("session_start", { reason: "new" });
+    expect(s2.messages).toHaveLength(0);
+
+    // Even without reason: "new" (e.g. fresh startup), the on-disk delivery marker prevents replay.
+    await s2.emit("session_start", { reason: "startup" });
+    expect(s2.messages).toHaveLength(0);
+    await s2.emit("session_shutdown");
+  });
+
+  it("skips pre-existing undelivered turns in a newer session while still delivering new turns and resumed sessions", async () => {
+    const legacyId = "33445566778899aa";
+    await ensurePrivateDir(workerPaths(legacyId).turnsDir);
+
+    const t0 = Date.now() - 60_000;
+    const tTurn1 = t0 + 10_000;
+    const tNewSession = t0 + 30_000;
+    const tTurn2 = tNewSession + 5_000;
+
+    const worker = makeWorker({
+      id: legacyId,
+      name: "persistent-qa",
+      lifecycle: "persistent",
+      status: "completed",
+      turnSeq: 1,
+    });
+    await writeWorker(worker);
+    await writeTurnPointer(legacyId, {
+      seq: 1,
+      startedAt: tTurn1,
+      promptFile: workerPaths(legacyId).turnPrompt(1),
+      background: true,
+    });
+    await writeTurnResultOnce(makeResult(legacyId, 1, "Turn 1 from session 1."));
+
+    const settleTurn = async (workerId: string, seq: number) => ({
+      worker: { ...worker, id: workerId, turnSeq: seq },
+      result: makeResult(workerId, seq, `Turn ${seq} answer.`),
+      formatted: `Worker persistent-qa [codex] completed:\nTurn ${seq} answer.`,
+    });
+
+    // A /new session created after turn 1 ignores turn 1 without claiming it.
+    const newSession = createHarness({ headerTimestamp: new Date(tNewSession).toISOString() });
+    createPiWatchExtension({ parentBlockId: "block-parent", isWorkerChild: false, settleTurn })(
+      newSession.api,
+    );
+    await newSession.emit("session_start", { reason: "new" });
+    expect(newSession.messages).toHaveLength(0);
+
+    // Reloading the /new session keeps ignoring pre-existing turn 1 via its session header timestamp.
+    await newSession.emit("session_start", { reason: "reload" });
+    expect(newSession.messages).toHaveLength(0);
+
+    // Resuming the original session (created before turn 1) still delivers undelivered turn 1 once.
+    const resumedOriginal = createHarness({ headerTimestamp: new Date(t0).toISOString() });
+    createPiWatchExtension({ parentBlockId: "block-parent", isWorkerChild: false, settleTurn })(
+      resumedOriginal.api,
+    );
+    await resumedOriginal.emit("session_start", { reason: "resume" });
+    expect(resumedOriginal.messages).toHaveLength(1);
+    expect(resumedOriginal.messages[0]?.message.content).toContain("Turn 1 answer.");
+    await resumedOriginal.emit("session_shutdown");
+
+    // A new background turn (seq 2) started after the /new session header is delivered to the /new session.
+    await writeWorker({ ...worker, turnSeq: 2 });
+    await writeTurnPointer(legacyId, {
+      seq: 2,
+      startedAt: tTurn2,
+      promptFile: workerPaths(legacyId).turnPrompt(2),
+      background: true,
+    });
+    await writeTurnResultOnce(makeResult(legacyId, 2, "Turn 2 answer."));
+
+    await newSession.emit("session_start", { reason: "reload" });
+    expect(newSession.messages).toHaveLength(1);
+    expect(newSession.messages[0]?.message.content).toContain("Turn 2 answer.");
+    await newSession.emit("session_shutdown");
   });
 });
